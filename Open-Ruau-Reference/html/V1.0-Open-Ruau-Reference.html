@@ -1,0 +1,448 @@
+<h1 id="user-content-bloxverse--luau-言語--studio-web-ide-完全技術リファレンス">BloxVerse — Luau 言語 &amp; Studio (Web IDE) 完全技術リファレンス</h1>
+<blockquote>
+<p>[!IMPORTANT]<br>
+本ドキュメントは <strong>BloxVerse</strong> プラットフォーム上で動作する <strong>独自実装 Luau 仮想マシン (VM)</strong>、<strong>Roblox 互換 DataModel エンジン API</strong>、<strong>3D物理・描画・音響仕様</strong>、および <strong>BloxVerse Studio (Web IDE)</strong> の完全仕様書です。人間による開発リファレンスとしてはもちろん、<strong>他の生成AI（ChatGPT / Claude / Gemini 等）にそのまま渡すことで、100%動作互換の Luau スクリプトやワールドデータを生成させるための厳密仕様書</strong>として設計されています。</p>
+</blockquote>
+<hr>
+<h2 id="user-content-1-ai開発者向け最重要ルールエンジン実行モデルと制約">1. AI・開発者向け最重要ルール（エンジン実行モデルと制約）</h2>
+<p>他のAIにスクリプトを生成させる際、一般的な本家 Roblox との微妙な差異でエラーを出さないよう、以下の<strong>10の鉄則</strong>を厳守してください。</p>
+<ol>
+<li><strong>自動実行されるスクリプトの配置場所</strong>:
+<ul>
+<li>ゲーム開始時（本番 Play または Studio の <code>Play (F5)</code> / <code>Run (F8)</code>）に自動実行されるのは、<code>Disabled == false</code> の <strong><code>Script</code></strong> および <strong><code>LocalScript</code></strong> のうち、以下の配下にあるものです：
+<ul>
+<li><code>game:GetService("ServerScriptService")</code>（推奨：ゲーム全体ロジック）</li>
+<li><code>workspace</code>（推奨：個別ギミックパーツの子スクリプト <code>script.Parent</code>）</li>
+<li><code>game:GetService("StarterPlayer")</code> / <code>StarterPlayerScripts</code></li>
+<li><code>game:GetService("StarterPack")</code> 内の <code>Tool</code> の子スクリプト（プレイヤーのホットバーに複製された時点で自動起動）</li>
+</ul>
+</li>
+<li><strong><code>ModuleScript</code></strong> は単体では自動実行されず、<code>require(moduleScript)</code> で呼び出された際に1度評価され結果がキャッシュされます。</li>
+</ul>
+</li>
+<li><strong>無限ループ防止バジェット（150,000 ステップ制限）</strong>:
+<ul>
+<li>1回の同期実行フレームで <code>150,000</code> ASTステップを超えると、ブラウザフリーズ防止のため <code>Script timeout: exhausted allowed execution time (missing task.wait() in loop?)</code> エラーで強制停止します。</li>
+<li><code>while true do ... end</code> や長時間のポーリングループ内では <strong>必ず <code>task.wait()</code>（最低16ms待機）</strong> を入れてください。</li>
+</ul>
+</li>
+<li><strong>真偽値（Truthiness）は本家 Luau 準拠</strong>:
+<ul>
+<li>偽（falsy）と判定されるのは <strong><code>false</code></strong> と <strong><code>nil</code></strong> のみです。<strong>数値の <code>0</code> や空文字列 <code>""</code> は真（truthy）</strong> です。</li>
+</ul>
+</li>
+<li><strong>プレイヤーキャラクター (<code>player.Character</code>) の構造</strong>:
+<ul>
+<li>スポーン時、<code>workspace</code> 直下にプレイヤー名の <code>Model</code> が生成されます。</li>
+<li>その子要素は <strong><code>Humanoid</code></strong> と <strong><code>HumanoidRootPart</code></strong>（<code>Part</code>, <code>Size = Vector3.new(2, 2, 1)</code>）です（※ <code>Head</code>, <code>Torso</code> 等の6部位メッシュと帽子・顔は WebGL2 レンダラーが <code>HumanoidRootPart</code> の座標から直接関節描画するため、<code>Character</code> の <code>Instance</code> 子要素としては存在しません。位置取得・テレポート・速度付与は必ず <strong><code>HumanoidRootPart</code></strong> に対して行ってください）。</li>
+<li>座標基準：<code>HumanoidRootPart.Position</code> が腰（中心）位置で、足裏は <code>Y - 3.0</code>、頭頂部は <code>Y + 2.3</code>（全高約 <code>5.3</code> studs）です。</li>
+</ul>
+</li>
+<li><strong>プレイヤーのジャンプ・ノックバック付与方法</strong>:
+<ul>
+<li><code>BodyVelocity</code> や <code>LinearVelocity</code> インスタンスは存在しません。代わりに <strong><code>HumanoidRootPart.Velocity = Vector3.new(vx, vy, vz)</code></strong> を直接代入してください（物理エンジンが毎フレーム読み取ってジャンプ台やノックバックとして反映します）。</li>
+</ul>
+</li>
+<li><strong>2D 画面 UI (<code>ScreenGui</code>) の更新方法</strong>:
+<ul>
+<li>本家 Roblox の <code>player.PlayerGui</code> への複製方式ではなく、<strong><code>game:GetService("StarterGui")</code> 直下の <code>ScreenGui</code> がそのまま全プレイヤーの画面 HUD にリアルタイム描画</strong>されます。</li>
+<li>スクリプトから UI テキストを書き換える際は、<code>StarterGui:FindFirstChild("MyHud").MyLabel.Text = "Score: 10"</code> のように <code>StarterGui</code> 内のインスタンスを直接変更してください。</li>
+</ul>
+</li>
+<li><strong>3D 頭上看板 (<code>BillboardGui</code>) の構造</strong>:
+<ul>
+<li><code>BasePart</code> の子として <code>BillboardGui</code> を置き、さらにその子として <strong><code>TextLabel</code></strong> を1つ配置すると、パーツ上方に <code>TextLabel.Text</code> が常時3D投影表示されます。</li>
+</ul>
+</li>
+<li><strong>移動床（Moving Platform）とコンベアベルト</strong>:
+<ul>
+<li><code>Anchored = true</code> のパーツを <code>TweenService</code> または <code>RunService.Heartbeat</code> で <code>Position</code> / <code>CFrame</code> 更新すると、上に乗っているプレイヤーも自動的に追従移動します。</li>
+<li><code>Anchored = true</code> のパーツに <code>part.Velocity = Vector3.new(0, 0, 15)</code> を設定すると、上に乗ったプレイヤーや非固定パーツを運ぶ<strong>コンベアベルト</strong>として機能します。</li>
+</ul>
+</li>
+<li><strong>物理演算パーツ（Unanchored Part）</strong>:
+<ul>
+<li><code>part.Anchored = false</code> にすると重力（<code>workspace.Gravity = 196.2</code>）に従って落下・衝突し、<code>Shape = Enum.PartType.Ball</code> の場合は高い反発係数（バウンド）を持ちます。</li>
+</ul>
+</li>
+<li><strong>メソッド呼び出し記法（<code>:</code> と <code>.</code>）</strong>:
+<ul>
+<li><code>Instance</code>・サービス・<code>Vector3</code>・<code>CFrame</code>・<code>Color3</code>・<code>RBXScriptSignal</code>・<code>Tween</code> のメソッドはすべて第1引数に <code>self</code> を受け取るため、<strong>必ずコロン記法 <code>obj:Method(...)</code></strong> で呼び出してください（コンストラクタ <code>Instance.new</code>, <code>Vector3.new</code>, <code>CFrame.Angles</code>, <code>Color3.fromRGB</code>, <code>BrickColor.new</code>, <code>TweenInfo.new</code> 等はドット記法 <code>.</code> です）。</li>
+</ul>
+</li>
+</ol>
+<hr>
+<h2 id="user-content-2-アーキテクチャ概要図">2. アーキテクチャ概要図</h2>
+<div class="mermaid" data-rendered="true"><svg id="mermaid-mx4keyc8-dyrn8y" width="100%" xmlns="http://www.w3.org/2000/svg" class="flowchart" style="max-width: 916px;" viewBox="0 0 916 555.632568359375" role="graphics-document document" aria-roledescription="flowchart-v2"><style>#mermaid-mx4keyc8-dyrn8y{font-family:"trebuchet ms",verdana,arial,sans-serif;font-size:16px;fill:#333;}@keyframes edge-animation-frame{from{stroke-dashoffset:0;}}@keyframes dash{to{stroke-dashoffset:0;}}#mermaid-mx4keyc8-dyrn8y .edge-animation-slow{stroke-dasharray:9,5!important;stroke-dashoffset:900;animation:dash 50s linear infinite;stroke-linecap:round;}#mermaid-mx4keyc8-dyrn8y .edge-animation-fast{stroke-dasharray:9,5!important;stroke-dashoffset:900;animation:dash 20s linear infinite;stroke-linecap:round;}#mermaid-mx4keyc8-dyrn8y .error-icon{fill:#552222;}#mermaid-mx4keyc8-dyrn8y .error-text{fill:#552222;stroke:#552222;}#mermaid-mx4keyc8-dyrn8y .edge-thickness-normal{stroke-width:1px;}#mermaid-mx4keyc8-dyrn8y .edge-thickness-thick{stroke-width:3.5px;}#mermaid-mx4keyc8-dyrn8y .edge-pattern-solid{stroke-dasharray:0;}#mermaid-mx4keyc8-dyrn8y .edge-thickness-invisible{stroke-width:0;fill:none;}#mermaid-mx4keyc8-dyrn8y .edge-pattern-dashed{stroke-dasharray:3;}#mermaid-mx4keyc8-dyrn8y .edge-pattern-dotted{stroke-dasharray:2;}#mermaid-mx4keyc8-dyrn8y .marker{fill:#333333;stroke:#333333;}#mermaid-mx4keyc8-dyrn8y .marker.cross{stroke:#333333;}#mermaid-mx4keyc8-dyrn8y svg{font-family:"trebuchet ms",verdana,arial,sans-serif;font-size:16px;}#mermaid-mx4keyc8-dyrn8y p{margin:0;}#mermaid-mx4keyc8-dyrn8y .label{font-family:"trebuchet ms",verdana,arial,sans-serif;color:#333;}#mermaid-mx4keyc8-dyrn8y .cluster-label text{fill:#333;}#mermaid-mx4keyc8-dyrn8y .cluster-label span{color:#333;}#mermaid-mx4keyc8-dyrn8y .cluster-label span p{background-color:transparent;}#mermaid-mx4keyc8-dyrn8y .label text,#mermaid-mx4keyc8-dyrn8y span{fill:#333;color:#333;}#mermaid-mx4keyc8-dyrn8y .node rect,#mermaid-mx4keyc8-dyrn8y .node circle,#mermaid-mx4keyc8-dyrn8y .node ellipse,#mermaid-mx4keyc8-dyrn8y .node polygon,#mermaid-mx4keyc8-dyrn8y .node path{fill:#ECECFF;stroke:#9370DB;stroke-width:1px;}#mermaid-mx4keyc8-dyrn8y .rough-node .label text,#mermaid-mx4keyc8-dyrn8y .node .label text,#mermaid-mx4keyc8-dyrn8y .image-shape .label,#mermaid-mx4keyc8-dyrn8y .icon-shape .label{text-anchor:middle;}#mermaid-mx4keyc8-dyrn8y .node .katex path{fill:#000;stroke:#000;stroke-width:1px;}#mermaid-mx4keyc8-dyrn8y .rough-node .label,#mermaid-mx4keyc8-dyrn8y .node .label,#mermaid-mx4keyc8-dyrn8y .image-shape .label,#mermaid-mx4keyc8-dyrn8y .icon-shape .label{text-align:center;}#mermaid-mx4keyc8-dyrn8y .node.clickable{cursor:pointer;}#mermaid-mx4keyc8-dyrn8y .root .anchor path{fill:#333333!important;stroke-width:0;stroke:#333333;}#mermaid-mx4keyc8-dyrn8y .arrowheadPath{fill:#333333;}#mermaid-mx4keyc8-dyrn8y .edgePath .path{stroke:#333333;stroke-width:2.0px;}#mermaid-mx4keyc8-dyrn8y .flowchart-link{stroke:#333333;fill:none;}#mermaid-mx4keyc8-dyrn8y .edgeLabel{background-color:rgba(232,232,232, 0.8);text-align:center;}#mermaid-mx4keyc8-dyrn8y .edgeLabel p{background-color:rgba(232,232,232, 0.8);}#mermaid-mx4keyc8-dyrn8y .edgeLabel rect{opacity:0.5;background-color:rgba(232,232,232, 0.8);fill:rgba(232,232,232, 0.8);}#mermaid-mx4keyc8-dyrn8y .labelBkg{background-color:rgba(232, 232, 232, 0.5);}#mermaid-mx4keyc8-dyrn8y .cluster rect{fill:#ffffde;stroke:#aaaa33;stroke-width:1px;}#mermaid-mx4keyc8-dyrn8y .cluster text{fill:#333;}#mermaid-mx4keyc8-dyrn8y .cluster span{color:#333;}#mermaid-mx4keyc8-dyrn8y div.mermaidTooltip{position:absolute;text-align:center;max-width:200px;padding:2px;font-family:"trebuchet ms",verdana,arial,sans-serif;font-size:12px;background:hsl(80, 100%, 96.2745098039%);border:1px solid #aaaa33;border-radius:2px;pointer-events:none;z-index:100;}#mermaid-mx4keyc8-dyrn8y .flowchartTitleText{text-anchor:middle;font-size:18px;fill:#333;}#mermaid-mx4keyc8-dyrn8y rect.text{fill:none;stroke-width:0;}#mermaid-mx4keyc8-dyrn8y .icon-shape,#mermaid-mx4keyc8-dyrn8y .image-shape{background-color:rgba(232,232,232, 0.8);text-align:center;}#mermaid-mx4keyc8-dyrn8y .icon-shape p,#mermaid-mx4keyc8-dyrn8y .image-shape p{background-color:rgba(232,232,232, 0.8);padding:2px;}#mermaid-mx4keyc8-dyrn8y .icon-shape rect,#mermaid-mx4keyc8-dyrn8y .image-shape rect{opacity:0.5;background-color:rgba(232,232,232, 0.8);fill:rgba(232,232,232, 0.8);}#mermaid-mx4keyc8-dyrn8y .label-icon{display:inline-block;height:1em;overflow:visible;vertical-align:-0.125em;}#mermaid-mx4keyc8-dyrn8y .node .label-icon path{fill:currentColor;stroke:revert;stroke-width:revert;}#mermaid-mx4keyc8-dyrn8y :root{--mermaid-font-family:"trebuchet ms",verdana,arial,sans-serif;}</style><g><marker id="mermaid-mx4keyc8-dyrn8y_flowchart-v2-pointEnd" class="marker flowchart-v2" viewBox="0 0 10 10" refX="5" refY="5" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" class="arrowMarkerPath" style="stroke-width: 1; stroke-dasharray: 1, 0;"></path></marker><marker id="mermaid-mx4keyc8-dyrn8y_flowchart-v2-pointStart" class="marker flowchart-v2" viewBox="0 0 10 10" refX="4.5" refY="5" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto"><path d="M 0 5 L 10 10 L 10 0 z" class="arrowMarkerPath" style="stroke-width: 1; stroke-dasharray: 1, 0;"></path></marker><marker id="mermaid-mx4keyc8-dyrn8y_flowchart-v2-circleEnd" class="marker flowchart-v2" viewBox="0 0 10 10" refX="11" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto"><circle cx="5" cy="5" r="5" class="arrowMarkerPath" style="stroke-width: 1; stroke-dasharray: 1, 0;"></circle></marker><marker id="mermaid-mx4keyc8-dyrn8y_flowchart-v2-circleStart" class="marker flowchart-v2" viewBox="0 0 10 10" refX="-1" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto"><circle cx="5" cy="5" r="5" class="arrowMarkerPath" style="stroke-width: 1; stroke-dasharray: 1, 0;"></circle></marker><marker id="mermaid-mx4keyc8-dyrn8y_flowchart-v2-crossEnd" class="marker cross flowchart-v2" viewBox="0 0 11 11" refX="12" refY="5.2" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto"><path d="M 1,1 l 9,9 M 10,1 l -9,9" class="arrowMarkerPath" style="stroke-width: 2; stroke-dasharray: 1, 0;"></path></marker><marker id="mermaid-mx4keyc8-dyrn8y_flowchart-v2-crossStart" class="marker cross flowchart-v2" viewBox="0 0 11 11" refX="-1" refY="5.2" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto"><path d="M 1,1 l 9,9 M 10,1 l -9,9" class="arrowMarkerPath" style="stroke-width: 2; stroke-dasharray: 1, 0;"></path></marker><g class="root"><g class="clusters"></g><g class="edgePaths"><path d="M476.339,53.556L424.639,61.13C372.939,68.704,269.54,83.852,217.84,96.926C166.141,110,166.141,121,166.141,126.5L166.141,132" id="L_Studio_DB_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_Studio_DB_0" data-points="W3sieCI6NDc2LjMzODUzOTEyMzUzNTE2LCJ5Ijo1My41NTU5MzM0NjUwNzM4Nn0seyJ4IjoxNjYuMTQwNjI1LCJ5Ijo5OX0seyJ4IjoxNjYuMTQwNjI1LCJ5IjoxMzZ9XQ==" marker-end="url(#mermaid-mx4keyc8-dyrn8y_flowchart-v2-pointEnd)"></path><path d="M676.828,62L693.69,68.167C710.552,74.333,744.276,86.667,761.138,105.969C778,125.272,778,151.544,778,179.816C778,208.088,778,238.36,778,261.056C778,283.753,778,298.872,778,306.432L778,313.992" id="L_Studio_Assets_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_Studio_Assets_0" data-points="W3sieCI6Njc2LjgyODEyNSwieSI6NjJ9LHsieCI6Nzc4LCJ5Ijo5OX0seyJ4Ijo3NzgsInkiOjE3Ny44MTYyNzY1NTAyOTI5N30seyJ4Ijo3NzgsInkiOjI2OC42MzI1NTMxMDA1ODU5NH0seyJ4Ijo3NzgsInkiOjMxNy45OTI0MDg3NTI0NDE0fV0=" marker-end="url(#mermaid-mx4keyc8-dyrn8y_flowchart-v2-pointEnd)"></path><path d="M166.141,219.633L166.141,227.799C166.141,235.966,166.141,252.299,189.81,268.42C213.479,284.541,260.818,300.45,284.488,308.404L308.157,316.358" id="L_DB_DM_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_DB_DM_0" data-points="W3sieCI6MTY2LjE0MDYyNSwieSI6MjE5LjYzMjU1MzEwMDU4NTk0fSx7IngiOjE2Ni4xNDA2MjUsInkiOjI2OC42MzI1NTMxMDA1ODU5NH0seyJ4IjozMTEuOTQ4Njg2MDc5NTQ1NDQsInkiOjMxNy42MzI1NTMxMDA1ODU5NH1d" marker-end="url(#mermaid-mx4keyc8-dyrn8y_flowchart-v2-pointEnd)"></path><path d="M712.844,381.905L696.203,388.36C679.563,394.814,646.281,407.723,616.858,420.066C587.435,432.408,561.869,444.184,549.087,450.071L536.304,455.959" id="L_Assets_Renderer_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_Assets_Renderer_0" data-points="W3sieCI6NzEyLjg0Mzc1LCJ5IjozODEuOTA1MjgwMzczMzEzMn0seyJ4Ijo2MTMsInkiOjQyMC42MzI1NTMxMDA1ODU5NH0seyJ4Ijo1MzIuNjcxMDUyNjMxNTc5LCJ5Ijo0NTcuNjMyNTUzMTAwNTg1OTR9XQ==" marker-end="url(#mermaid-mx4keyc8-dyrn8y_flowchart-v2-pointEnd)"></path><path d="M778,395.273L778,399.499C778,403.726,778,412.179,778,421.906C778,431.633,778,442.633,778,448.133L778,453.633" id="L_Assets_Audio_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_Assets_Audio_0" data-points="W3sieCI6Nzc4LCJ5IjozOTUuMjcyNjk3NDQ4NzMwNDd9LHsieCI6Nzc4LCJ5Ijo0MjAuNjMyNTUzMTAwNTg1OTR9LHsieCI6Nzc4LCJ5Ijo0NTcuNjMyNTUzMTAwNTg1OTR9XQ==" marker-end="url(#mermaid-mx4keyc8-dyrn8y_flowchart-v2-pointEnd)"></path><path d="M477.688,220.816L477.688,228.786C477.688,236.755,477.688,252.694,473.404,268.249C469.121,283.805,460.554,298.977,456.271,306.563L451.987,314.149" id="L_Luau_DM_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_Luau_DM_0" data-points="W3sieCI6NDc3LjY4NzUsInkiOjIxNi44MTYyNzY1NTAyOTI5N30seyJ4Ijo0NzcuNjg3NSwieSI6MjY4LjYzMjU1MzEwMDU4NTk0fSx7IngiOjQ1MC4wMjA1OTY1OTA5MDkwNywieSI6MzE3LjYzMjU1MzEwMDU4NTk0fV0=" marker-start="url(#mermaid-mx4keyc8-dyrn8y_flowchart-v2-pointStart)" marker-end="url(#mermaid-mx4keyc8-dyrn8y_flowchart-v2-pointEnd)"></path><path d="M294.094,386.184L268.078,391.926C242.063,397.667,190.031,409.15,164.016,418.391C138,427.633,138,434.633,138,438.133L138,441.633" id="L_DM_Physics_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_DM_Physics_0" data-points="W3sieCI6Mjk4LCJ5IjozODUuMzIyMjA4MjcyOTk5N30seyJ4IjoxMzgsInkiOjQyMC42MzI1NTMxMDA1ODU5NH0seyJ4IjoxMzgsInkiOjQ0NS42MzI1NTMxMDA1ODU5NH1d" marker-start="url(#mermaid-mx4keyc8-dyrn8y_flowchart-v2-pointStart)" marker-end="url(#mermaid-mx4keyc8-dyrn8y_flowchart-v2-pointEnd)"></path><path d="M428,395.633L428,399.799C428,403.966,428,412.299,429.453,421.988C430.906,431.676,433.813,442.72,435.266,448.242L436.719,453.764" id="L_DM_Renderer_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_DM_Renderer_0" data-points="W3sieCI6NDI4LCJ5IjozOTUuNjMyNTUzMTAwNTg1OTR9LHsieCI6NDI4LCJ5Ijo0MjAuNjMyNTUzMTAwNTg1OTR9LHsieCI6NDM3LjczNjg0MjEwNTI2MzIsInkiOjQ1Ny42MzI1NTMxMDA1ODU5NH1d" marker-end="url(#mermaid-mx4keyc8-dyrn8y_flowchart-v2-pointEnd)"></path><path d="M528.547,395.633L539.289,399.799C550.031,403.966,571.516,412.299,596.652,422.379C621.789,432.459,650.577,444.286,664.972,450.199L679.366,456.113" id="L_DM_Audio_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_DM_Audio_0" data-points="W3sieCI6NTI4LjU0Njg3NSwieSI6Mzk1LjYzMjU1MzEwMDU4NTk0fSx7IngiOjU5MywieSI6NDIwLjYzMjU1MzEwMDU4NTk0fSx7IngiOjY4My4wNjU3ODk0NzM2ODQyLCJ5Ijo0NTcuNjMyNTUzMTAwNTg1OTR9XQ==" marker-end="url(#mermaid-mx4keyc8-dyrn8y_flowchart-v2-pointEnd)"></path></g><g class="edgeLabels"><g class="edgeLabel" transform="translate(166.140625, 99)"><g class="label" data-id="L_Studio_DB_0" transform="translate(-77.328125, -12)"><foreignObject width="154.65625" height="24"><div xmlns="http://www.w3.org/1999/xhtml" class="labelBkg" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="edgeLabel"><p>Save / Publish (JSON)</p></span></div></foreignObject></g></g><g class="edgeLabel" transform="translate(778, 177.81627655029297)"><g class="label" data-id="L_Studio_Assets_0" transform="translate(-85.625, -12)"><foreignObject width="171.25" height="24"><div xmlns="http://www.w3.org/1999/xhtml" class="labelBkg" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="edgeLabel"><p>Upload .mp3/.wav/.obj</p></span></div></foreignObject></g></g><g class="edgeLabel" transform="translate(166.140625, 268.63255310058594)"><g class="label" data-id="L_DB_DM_0" transform="translate(-38.765625, -12)"><foreignObject width="77.53125" height="24"><div xmlns="http://www.w3.org/1999/xhtml" class="labelBkg" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="edgeLabel"><p>Load Place</p></span></div></foreignObject></g></g><g class="edgeLabel"><g class="label" data-id="L_Assets_Renderer_0" transform="translate(0, 0)"><foreignObject width="0" height="0"><div xmlns="http://www.w3.org/1999/xhtml" class="labelBkg" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="edgeLabel"></span></div></foreignObject></g></g><g class="edgeLabel"><g class="label" data-id="L_Assets_Audio_0" transform="translate(0, 0)"><foreignObject width="0" height="0"><div xmlns="http://www.w3.org/1999/xhtml" class="labelBkg" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="edgeLabel"></span></div></foreignObject></g></g><g class="edgeLabel" transform="translate(477.6875, 268.63255310058594)"><g class="label" data-id="L_Luau_DM_0" transform="translate(-100, -24)"><foreignObject width="200" height="48"><div xmlns="http://www.w3.org/1999/xhtml" class="labelBkg" style="display: table; white-space: break-spaces; line-height: 1.5; max-width: 200px; text-align: center; width: 200px;"><span class="edgeLabel"><p>Properties / Methods / Signals</p></span></div></foreignObject></g></g><g class="edgeLabel"><g class="label" data-id="L_DM_Physics_0" transform="translate(0, 0)"><foreignObject width="0" height="0"><div xmlns="http://www.w3.org/1999/xhtml" class="labelBkg" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="edgeLabel"></span></div></foreignObject></g></g><g class="edgeLabel"><g class="label" data-id="L_DM_Renderer_0" transform="translate(0, 0)"><foreignObject width="0" height="0"><div xmlns="http://www.w3.org/1999/xhtml" class="labelBkg" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="edgeLabel"></span></div></foreignObject></g></g><g class="edgeLabel"><g class="label" data-id="L_DM_Audio_0" transform="translate(0, 0)"><foreignObject width="0" height="0"><div xmlns="http://www.w3.org/1999/xhtml" class="labelBkg" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="edgeLabel"></span></div></foreignObject></g></g></g><g class="nodes"><g class="node default" id="flowchart-Studio-0" transform="translate(603, 35)"><rect class="basic label-container" style="" x="-126.66146087646484" y="-27" width="253.3229217529297" height="54"></rect><g class="label" style="" transform="translate(-96.66146087646484, -12)"><rect></rect><foreignObject width="193.3229217529297" height="24"><div xmlns="http://www.w3.org/1999/xhtml" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="nodeLabel"><p>BloxVerse Studio (Web IDE)</p></span></div></foreignObject></g></g><g class="node default" id="flowchart-DB-1" transform="translate(166.140625, 177.81627655029297)"><path d="M0,14.877517967405609 a91.859375,14.877517967405609 0,0,0 183.71875,0 a91.859375,14.877517967405609 0,0,0 -183.71875,0 l0,53.87751796740561 a91.859375,14.877517967405609 0,0,0 183.71875,0 l0,-53.87751796740561" class="basic label-container" style="" transform="translate(-91.859375, -41.816276951108414)"></path><g class="label" style="" transform="translate(-84.359375, -2)"><rect></rect><foreignObject width="168.71875" height="24"><div xmlns="http://www.w3.org/1999/xhtml" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="nodeLabel"><p>SQLite DataModel Store</p></span></div></foreignObject></g></g><g class="node default" id="flowchart-Assets-3" transform="translate(778, 356.63255310058594)"><path d="M0,12.760097919216646 a65.15625,12.760097919216646 0,0,0 130.3125,0 a65.15625,12.760097919216646 0,0,0 -130.3125,0 l0,51.76009791921665 a65.15625,12.760097919216646 0,0,0 130.3125,0 l0,-51.76009791921665" class="basic label-container" style="" transform="translate(-65.15625, -38.64014687882497)"></path><g class="label" style="" transform="translate(-57.65625, -2)"><rect></rect><foreignObject width="115.3125" height="24"><div xmlns="http://www.w3.org/1999/xhtml" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="nodeLabel"><p>public/uploads/</p></span></div></foreignObject></g></g><g class="node default" id="flowchart-DM-5" transform="translate(428, 356.63255310058594)"><rect class="basic label-container" style="" x="-130" y="-39" width="260" height="78"></rect><g class="label" style="" transform="translate(-100, -24)"><rect></rect><foreignObject width="200" height="48"><div xmlns="http://www.w3.org/1999/xhtml" style="display: table; white-space: break-spaces; line-height: 1.5; max-width: 200px; text-align: center; width: 200px;"><span class="nodeLabel"><p>GameDataModel (Instance Tree)</p></span></div></foreignObject></g></g><g class="node default" id="flowchart-Renderer-7" transform="translate(448, 496.63255310058594)"><rect class="basic label-container" style="" x="-130" y="-39" width="260" height="78"></rect><g class="label" style="" transform="translate(-100, -24)"><rect></rect><foreignObject width="200" height="48"><div xmlns="http://www.w3.org/1999/xhtml" style="display: table; white-space: break-spaces; line-height: 1.5; max-width: 200px; text-align: center; width: 200px;"><span class="nodeLabel"><p>WebGL2 Shadow &amp; Material Renderer</p></span></div></foreignObject></g></g><g class="node default" id="flowchart-Audio-9" transform="translate(778, 496.63255310058594)"><rect class="basic label-container" style="" x="-130" y="-39" width="260" height="78"></rect><g class="label" style="" transform="translate(-100, -24)"><rect></rect><foreignObject width="200" height="48"><div xmlns="http://www.w3.org/1999/xhtml" style="display: table; white-space: break-spaces; line-height: 1.5; max-width: 200px; text-align: center; width: 200px;"><span class="nodeLabel"><p>WorkspaceSoundController (2D/3D Audio)</p></span></div></foreignObject></g></g><g class="node default" id="flowchart-Luau-10" transform="translate(477.6875, 177.81627655029297)"><rect class="basic label-container" style="" x="-130" y="-39" width="260" height="78"></rect><g class="label" style="" transform="translate(-100, -24)"><rect></rect><foreignObject width="200" height="48"><div xmlns="http://www.w3.org/1999/xhtml" style="display: table; white-space: break-spaces; line-height: 1.5; max-width: 200px; text-align: center; width: 200px;"><span class="nodeLabel"><p>Luau Lexer -&gt; Parser -&gt; Async VM</p></span></div></foreignObject></g></g><g class="node default" id="flowchart-Physics-13" transform="translate(138, 496.63255310058594)"><rect class="basic label-container" style="" x="-130" y="-51" width="260" height="102"></rect><g class="label" style="" transform="translate(-100, -36)"><rect></rect><foreignObject width="200" height="72"><div xmlns="http://www.w3.org/1999/xhtml" style="display: table; white-space: break-spaces; line-height: 1.5; max-width: 200px; text-align: center; width: 200px;"><span class="nodeLabel"><p>PhysicsWorld (OBB / Wedge / Seat / Dynamic Parts)</p></span></div></foreignObject></g></g></g></g></g></svg></div>
+<hr>
+<h2 id="user-content-3-luau-言語仕様対応構文演算子型システム">3. Luau 言語仕様（対応構文・演算子・型システム）</h2>
+<p>BloxVerse は Lua 5.1 ベースではなく、<strong>Roblox 独自の Luau 構文仕様</strong>をネイティブに字句解析・構文解析して実行します。</p>
+<h3 id="user-content-31-リテラルとコメント">3.1 リテラルとコメント</h3>
+<div class="table-wrapper"><table><thead><tr><th align="left">機能</th><th align="left">記法例</th><th align="left">備考</th></tr></thead><tbody><tr><td align="left">行コメント / ブロックコメント</td><td align="left"><code>-- comment</code> / <code>--[[ multi ]]</code> / <code>--[=[ nested ]=]</code></td><td align="left"><code>--!strict</code>, <code>--!nonstrict</code>, <code>--!native</code> プラグマ記述可</td></tr><tr><td align="left">数値リテラル</td><td align="left"><code>42</code>, <code>3.14</code>, <code>1e-5</code>, <code>1_000_000</code>, <code>0xFF_00</code>, <code>0b1010_0101</code></td><td align="left">アンダースコア区切り、16進数 <code>0x</code>、2進数 <code>0b</code> 対応</td></tr><tr><td align="left">通常の文字列</td><td align="left"><code>"hello\n"</code>, <code>'world'</code>, <code>[[複数行文字列]]</code>, <code>\x41</code>, <code>\u{3042}</code></td><td align="left">標準エスケープシーケンス完全対応</td></tr><tr><td align="left"><strong>補間文字列 (String Interpolation)</strong></td><td align="left"><code>`Hello {player.Name}, coins = {coins + 10}!`</code></td><td align="left">バッククォート <code>`</code> 内で <code>{式}</code> を自動 <code>tostring</code> 展開（<code>\{</code> でエスケープ）</td></tr></tbody></table></div>
+<h3 id="user-content-32-演算子と優先順位高い順">3.2 演算子と優先順位（高い順）</h3>
+<ol>
+<li>べき乗: <code>^</code>（右結合）</li>
+<li>単項演算子: <code>not</code>, <code>#</code>（文字列長・テーブル配列長）, <code>-</code>（数値反転および <code>-Vector3</code>）</li>
+<li>乗除余: <code>*</code>, <code>/</code>, <strong><code>//</code>（Luau 整数床除算）</strong>, <code>%</code>（Lua 床剰余）</li>
+<li>加減算: <code>+</code>, <code>-</code>（<code>Vector3</code>, <code>Vector2</code>, <code>CFrame</code>, <code>UDim2</code> のオーバーロード対応）</li>
+<li>文字列連結: <code>..</code>（右結合）</li>
+<li>比較演算子: <code>&lt;</code>, <code>&gt;</code>, <code>&lt;=</code>, <code>&gt;=</code>, <code>~=</code>, <code>==</code></li>
+<li>論理積: <code>and</code>（短絡評価）</li>
+<li>論理和: <code>or</code>（短絡評価）</li>
+</ol>
+<h3 id="user-content-33-luau-拡張構文">3.3 Luau 拡張構文</h3>
+<pre><code class="language-lua">-- 1. 複合代入演算子 (+=, -=, *=, /=, //=, %=, ^=, ..=)
+score += 10
+part.Position += Vector3.new(0, 2, 0)
+part.Orientation += Vector3.new(0, 90 * dt, 0)
+msg ..= "!"
+
+-- 2. インライン if-then-else 式（三項演算子相当）
+local rank: string = if score &gt;= 100 then "S" elseif score &gt;= 50 then "A" else "B"
+
+-- 3. ループ内の continue 文 と break 文
+for i = 1, 10 do
+    if i % 2 == 0 then
+        continue
+    end
+    if i &gt; 7 then
+        break
+    end
+    print(i)
+end
+
+-- 4. 一般化イテレーション（pairs / ipairs なしでテーブルを直接 for-in 可能）
+for index, child in workspace:GetChildren() do
+    print(index, child.Name)
+end
+
+-- 5. 漸進的型注釈 (Gradual Type Annotations) と型アサーション (::)
+type PlayerStats = { Coins: number, Stage: number? }
+export type Handler&lt;T&gt; = (item: T, dt: number) -&gt; boolean
+
+local pad = workspace:WaitForChild("Pad") :: BasePart
+local function boost(target: BasePart, power: number?): Vector3
+    local p = power or 50
+    return Vector3.new(0, p, 0)
+end
+</code></pre>
+<blockquote>
+<p><strong>備考</strong>: 型注釈（<code>: Type</code>, <code>:: Type</code>, <code>type Alias = ...</code>, ジェネリクス <code>&lt;T&gt;</code>, ユニオン <code>A | B</code>, 交差 <code>A &amp; B</code>, オプショナル <code>T?</code>, <code>typeof(expr)</code>）はパーサーで完全検証され、実行時にはオーバーヘッドゼロで評価されます。</p>
+</blockquote>
+<hr>
+<h2 id="user-content-4-luau-標準ライブラリ--グローバル関数一覧">4. Luau 標準ライブラリ &amp; グローバル関数一覧</h2>
+<h3 id="user-content-41-基本グローバル関数">4.1 基本グローバル関数</h3>
+<div class="table-wrapper"><table><thead><tr><th align="left">関数 / 変数</th><th align="left">説明</th></tr></thead><tbody><tr><td align="left"><code>_VERSION</code></td><td align="left"><code>"Luau"</code></td></tr><tr><td align="left"><code>_G</code></td><td align="left">同一ランタイム内の全スクリプト間で共有されるグローバル <code>table</code></td></tr><tr><td align="left"><code>print(...)</code></td><td align="left">Studio の Output に白色（info）で出力（特定の達成ログはチャット System 通知にも連携）</td></tr><tr><td align="left"><code>warn(...)</code></td><td align="left">Studio の Output に黄色（warn）で出力</td></tr><tr><td align="left"><code>error(message)</code></td><td align="left">実行時エラーを送出しスクリプト／コルーチンを中断（Output に赤色で行番号付き表示）</td></tr><tr><td align="left"><code>assert(cond, msg?)</code></td><td align="left"><code>cond</code> が偽なら <code>msg</code> でエラー送出、真なら <code>cond</code> を返す</td></tr><tr><td align="left"><code>type(v)</code></td><td align="left">基本型名を返す（<code>"nil"</code>, <code>"boolean"</code>, <code>"number"</code>, <code>"string"</code>, <code>"function"</code>, <code>"table"</code>, <code>"userdata"</code>）</td></tr><tr><td align="left"><code>typeof(v)</code></td><td align="left">Roblox 拡張型名を返す（<code>"Instance"</code>, <code>"Vector3"</code>, <code>"Vector2"</code>, <code>"CFrame"</code>, <code>"Color3"</code>, <code>"BrickColor"</code>, <code>"UDim"</code>, <code>"UDim2"</code>, <code>"TweenInfo"</code>, <code>"Enum"</code>, <code>"EnumItem"</code>, <code>"RBXScriptSignal"</code>, <code>"RBXScriptConnection"</code>, <code>"RaycastResult"</code> 等）</td></tr><tr><td align="left"><code>tostring(v)</code> / <code>tonumber(v, base?)</code></td><td align="left">文字列変換 / 数値変換（変換不可時は <code>nil</code>）</td></tr><tr><td align="left"><code>select(indexOrHash, ...)</code></td><td align="left"><code>"#"</code> で可変長引数の個数、数値 <code>i</code> で <code>i</code> 番目以降の多値返却</td></tr><tr><td align="left"><code>pairs(t)</code> / <code>ipairs(t)</code> / <code>next(t, k?)</code></td><td align="left">テーブル反復子</td></tr><tr><td align="left"><code>unpack(t, i?, j?)</code></td><td align="left">テーブル要素の多値展開</td></tr><tr><td align="left"><code>pcall(fn, ...)</code> / <code>xpcall(fn, errHandler, ...)</code></td><td align="left">非同期（<code>task.wait</code> 含む）関数にも対応した保護呼び出し。<code>ok, resultOrErr</code> を返す</td></tr><tr><td align="left"><code>setmetatable(t, mt)</code> / <code>getmetatable(t)</code></td><td align="left">メタテーブル設定・取得（<code>__index</code>, <code>__newindex</code>, <code>__tostring</code>, <code>__call</code>, <code>__add</code>, <code>__sub</code>, <code>__mul</code>, <code>__div</code>, <code>__pow</code>, <code>__mod</code> 対応）</td></tr><tr><td align="left"><code>rawget(t, k)</code> / <code>rawset(t, k, v)</code> / <code>rawequal(a, b)</code> / <code>rawlen(v)</code></td><td align="left">メタメソッドを介さない直接テーブル操作</td></tr><tr><td align="left"><code>require(moduleScript)</code></td><td align="left"><code>ModuleScript</code> を実行して返り値を取得（キャッシュあり）</td></tr><tr><td align="left"><code>tick()</code> / <code>time()</code> / <code>elapsedTime()</code></td><td align="left"><code>tick()</code> は UNIX 秒（小数付き）、<code>time()</code> / <code>elapsedTime()</code> は起動後経過秒数</td></tr></tbody></table></div>
+<h3 id="user-content-42-task-ライブラリ非同期スケジューラ">4.2 <code>task</code> ライブラリ（非同期スケジューラ）</h3>
+<div class="table-wrapper"><table><thead><tr><th align="left">関数</th><th align="left">説明</th></tr></thead><tbody><tr><td align="left"><code>task.wait(seconds?: number): (number, number)</code></td><td align="left">指定秒数（省略時約1フレーム <code>0.016s</code>）待機し、<code>実測経過秒数, 総経過秒数</code> を返す</td></tr><tr><td align="left"><code>task.spawn(fn, ...): ThreadHandle</code></td><td align="left">新しい非同期スレッドで即座に <code>fn(...)</code> を起動</td></tr><tr><td align="left"><code>task.defer(fn, ...): ThreadHandle</code></td><td align="left">次のティックで <code>fn(...)</code> を非同期実行</td></tr><tr><td align="left"><code>task.delay(seconds: number, fn, ...): ThreadHandle</code></td><td align="left"><code>seconds</code> 秒後に <code>fn(...)</code> を実行</td></tr><tr><td align="left"><code>task.cancel(handle)</code></td><td align="left"><code>spawn</code> / <code>defer</code> / <code>delay</code> の未完了ハンドルをキャンセル</td></tr><tr><td align="left">※レガシー互換グローバル</td><td align="left"><code>wait(sec?)</code>, <code>spawn(fn)</code>, <code>delay(sec, fn)</code> も利用可能</td></tr></tbody></table></div>
+<h3 id="user-content-43-math--table--string--bit32--os--coroutine">4.3 <code>math</code> / <code>table</code> / <code>string</code> / <code>bit32</code> / <code>os</code> / <code>coroutine</code></h3>
+<ul>
+<li><strong><code>math</code></strong>: <code>pi</code>, <code>huge</code>, <code>abs</code>, <code>acos</code>, <code>asin</code>, <code>atan</code>, <code>atan2</code>, <code>ceil</code>, <strong><code>clamp(x, min, max)</code></strong>, <code>cos</code>, <code>cosh</code>, <code>deg</code>, <code>exp</code>, <code>floor</code>, <code>fmod</code>, <strong><code>lerp(a, b, t)</code></strong>, <code>log</code>, <code>log10</code>, <code>max</code>, <code>min</code>, <code>modf</code>, <strong><code>noise(x, y?, z?)</code>（3D Perlin ノイズ）</strong>, <code>pow</code>, <code>rad</code>, <code>random(m?, n?)</code>, <code>randomseed</code>, <strong><code>round(x)</code></strong>, <strong><code>sign(x)</code></strong>, <code>sin</code>, <code>sinh</code>, <code>sqrt</code>, <code>tan</code>, <code>tanh</code></li>
+<li><strong><code>table</code></strong>: <code>create(count, value?)</code>, <code>insert(t, [pos,] val)</code>, <code>remove(t, pos?)</code>, <code>find(t, needle, init?)</code>, <code>clear(t)</code>, <code>clone(t)</code>, <code>freeze(t)</code>, <code>isfrozen(t)</code>, <code>concat(t, sep?, i?, j?)</code>, <code>sort(t, comp?)</code>, <code>pack(...)</code>, <code>unpack(t, i?, j?)</code></li>
+<li><strong><code>string</code></strong>: <code>len</code>, <code>upper</code>, <code>lower</code>, <code>reverse</code>, <code>rep(s, n, sep?)</code>, <code>sub(s, i, j?)</code>, <code>byte(s, i?, j?)</code>, <code>char(...)</code>, <strong><code>split(s, sep?)</code></strong>, <code>format(fmt, ...)</code>（<code>%s, %q, %d, %i, %0Nd, %.Nf, %x, %X, %o, %%</code>）, <code>find</code>, <code>match</code>, <code>gmatch</code>, <code>gsub</code>（Lua パターン <code>%a, %d, %l, %u, %w, %s, %p</code> 対応）</li>
+<li><strong><code>bit32</code></strong>: <code>band</code>, <code>bor</code>, <code>bxor</code>, <code>bnot</code>, <code>btest</code>, <code>lshift</code>, <code>rshift</code>, <code>arshift</code></li>
+<li><strong><code>os</code></strong>: <code>os.clock()</code>, <code>os.time()</code>, <code>os.difftime(t2, t1)</code>, <code>os.date()</code></li>
+<li><strong><code>coroutine</code></strong>: <code>create</code>, <code>resume</code>, <code>status</code>, <code>wrap</code>, <code>yield</code></li>
+</ul>
+<hr>
+<h2 id="user-content-5-roblox-データ型datatypesと列挙型enum">5. Roblox データ型（DataTypes）と列挙型（<code>Enum</code>）</h2>
+<h3 id="user-content-51-vector3--vector2--udim2">5.1 <code>Vector3</code> / <code>Vector2</code> / <code>UDim2</code></h3>
+<ul>
+<li><strong><code>Vector3</code></strong>:
+<ul>
+<li>コンストラクタ・定数: <code>Vector3.new(x?, y?, z?)</code>, <code>Vector3.zero</code>, <code>Vector3.one</code>, <code>Vector3.xAxis</code>, <code>Vector3.yAxis</code>, <code>Vector3.zAxis</code></li>
+<li>プロパティ: <code>.X</code>, <code>.Y</code>, <code>.Z</code>（小文字 <code>.x</code>, <code>.y</code>, <code>.z</code> も読取可）, <code>.Magnitude</code>, <code>.Unit</code></li>
+<li>演算子: <code>v1 + v2</code>, <code>v1 - v2</code>, <code>v1 * v2</code>, <code>v * num</code>, <code>num * v</code>, <code>v / num</code>, <code>v1 / v2</code>, <code>-v</code>, <code>v1 == v2</code></li>
+<li>メソッド: <code>v1:Lerp(v2, alpha)</code>, <code>v1:Dot(v2)</code>, <code>v1:Cross(v2)</code></li>
+</ul>
+</li>
+<li><strong><code>Vector2</code></strong>: <code>Vector2.new(x?, y?)</code>, <code>Vector2.zero</code>, <code>Vector2.one</code>, <code>.X</code>, <code>.Y</code>, <code>.Magnitude</code>, <code>+</code>, <code>-</code>, <code>*</code></li>
+<li><strong><code>UDim2</code></strong>（2D GUI 座標・サイズ指定）:
+<ul>
+<li>コンストラクタ: <code>UDim2.new(xScale, xOffset, yScale, yOffset)</code>, <code>UDim2.fromScale(xs, ys)</code>, <code>UDim2.fromOffset(xo, yo)</code></li>
+<li>プロパティ・メソッド: <code>.X.Scale</code>, <code>.X.Offset</code>, <code>.Y.Scale</code>, <code>.Y.Offset</code>, <code>u1 + u2</code>, <code>u1:Lerp(u2, alpha)</code></li>
+</ul>
+</li>
+</ul>
+<h3 id="user-content-52-cframe3次元位置33回転行列">5.2 <code>CFrame</code>（3次元位置＋3×3回転行列）</h3>
+<ul>
+<li><strong>コンストラクタ・定数</strong>:
+<ul>
+<li><code>CFrame.new()</code> / <code>CFrame.identity</code></li>
+<li><code>CFrame.new(x, y, z)</code> / <code>CFrame.new(posVec3)</code></li>
+<li><code>CFrame.new(posVec3, lookAtVec3)</code> / <code>CFrame.lookAt(atVec3, lookVec3, upVec3?)</code></li>
+<li><code>CFrame.Angles(rxRad, ryRad, rzRad)</code>（ラジアン指定！角度から変換する場合は <code>math.rad(deg)</code> を使用）</li>
+<li><code>CFrame.fromEulerAnglesXYZ(rx, ry, rz)</code> / <code>CFrame.fromEulerAnglesYXZ(rx, ry, rz)</code> / <code>CFrame.fromOrientation(rx, ry, rz)</code></li>
+</ul>
+</li>
+<li><strong>プロパティ</strong>: <code>.Position</code>（または <code>.p</code>）, <code>.X</code>, <code>.Y</code>, <code>.Z</code>, <code>.LookVector</code>（前方 <code>-Z</code> 単位ベクトル）, <code>.RightVector</code>（右方 <code>+X</code>）, <code>.UpVector</code>（上方 <code>+Y</code>）</li>
+<li><strong>演算子・メソッド</strong>:
+<ul>
+<li><code>cf1 * cf2</code>（CFrame 合成）, <code>cf * vec3</code>（ローカル座標をワールド座標へ変換）, <code>cf + vec3</code>, <code>cf - vec3</code></li>
+<li><code>cf:Inverse()</code>, <code>cf:ToWorldSpace(cf2)</code>, <code>cf:PointToWorldSpace(vec3)</code>, <code>cf:Lerp(goalCF, alpha)</code></li>
+</ul>
+</li>
+</ul>
+<h3 id="user-content-53-color3--brickcolor">5.3 <code>Color3</code> &amp; <code>BrickColor</code></h3>
+<ul>
+<li><strong><code>Color3</code></strong>:
+<ul>
+<li>コンストラクタ: <code>Color3.new(r, g, b)</code>（<code>0..1</code>）, <code>Color3.fromRGB(r, g, b)</code>（<code>0..255</code>）, <code>Color3.fromHSV(h, s, v)</code>（<code>0..1</code>）, <code>Color3.fromHex("#FF8800")</code></li>
+<li>プロパティ・メソッド: <code>.R</code>, <code>.G</code>, <code>.B</code>, <code>c:Lerp(goalColor, alpha)</code>, <code>c:ToHex()</code></li>
+</ul>
+</li>
+<li><strong><code>BrickColor</code></strong>:
+<ul>
+<li>コンストラクタ: <code>BrickColor.new("Bright red")</code>, <code>BrickColor.Random()</code>, <code>BrickColor.Red()</code>, <code>BrickColor.Blue()</code>, <code>BrickColor.Green()</code>, <code>BrickColor.Yellow()</code>, <code>BrickColor.White()</code>, <code>BrickColor.Black()</code></li>
+<li>プロパティ: <code>.Name</code>, <code>.Color</code>（対応する <code>Color3</code>）</li>
+<li><strong>全35色の公式対応 <code>BrickColor</code> 名一覧</strong>:<br>
+<code>Institutional white</code>, <code>White</code>, <code>Light stone grey</code>, <code>Medium stone grey</code>, <code>Dark stone grey</code>, <code>Black</code>, <code>Really black</code>, <code>Bright red</code>, <code>Really red</code>, <code>Crimson</code>, <code>Neon orange</code>, <code>Bright orange</code>, <code>Bright yellow</code>, <code>New Yeller</code>, <code>Gold</code>, <code>Brick yellow</code>, <code>Sand yellow</code>, <code>Burlap</code>, <code>Reddish brown</code>, <code>Lime green</code>, <code>Bright green</code>, <code>Br. yellowish green</code>, <code>Shamrock</code>, <code>Mint</code>, <code>Toothpaste</code>, <code>Cyan</code>, <code>Pastel Blue</code>, <code>Electric blue</code>, <code>Bright blue</code>, <code>Really blue</code>, <code>Storm blue</code>, <code>Royal purple</code>, <code>Alder</code>, <code>Hot pink</code>, <code>Pink</code></li>
+</ul>
+</li>
+</ul>
+<h3 id="user-content-54-tweeninfo--raycastparams--rbxscriptsignal">5.4 <code>TweenInfo</code> / <code>RaycastParams</code> / <code>RBXScriptSignal</code></h3>
+<ul>
+<li><strong><code>TweenInfo.new(time?, easingStyle?, easingDirection?, repeatCount?, reverses?, delayTime?)</code></strong>:
+<ul>
+<li><code>repeatCount</code> に <code>-1</code> を指定すると無限ループ再生、<code>reverses = true</code> で往復アニメーションになります。</li>
+</ul>
+</li>
+<li><strong><code>RaycastParams.new()</code></strong>:
+<ul>
+<li><code>.FilterDescendantsInstances = { charModel }</code>（除外するインスタンス配列）, <code>.FilterType = Enum.RaycastFilterType.Exclude</code></li>
+</ul>
+</li>
+<li><strong><code>RBXScriptSignal</code>（イベントオブジェクト）</strong>:
+<ul>
+<li><code>signal:Connect(callback): RBXScriptConnection</code>（解除は <code>conn:Disconnect()</code>, 状態確認は <code>conn.Connected</code>）</li>
+<li><code>signal:Once(callback): RBXScriptConnection</code>（1回だけ発火して自動切断）</li>
+<li><code>signal:Wait()</code>（次の発火までコルーチンを待機し、イベント引数を返す）</li>
+</ul>
+</li>
+</ul>
+<h3 id="user-content-55-対応-enum-一覧">5.5 対応 <code>Enum</code> 一覧</h3>
+<ul>
+<li><strong><code>Enum.PartType</code></strong>: <code>Block</code>, <code>Ball</code>, <code>Cylinder</code>, <code>Wedge</code>, <code>CornerWedge</code></li>
+<li><strong><code>Enum.Material</code></strong>: <code>Plastic</code>, <code>SmoothPlastic</code>, <code>Neon</code>, <code>Wood</code>, <code>WoodPlanks</code>, <code>Slate</code>, <code>Concrete</code>, <code>Brick</code>, <code>Granite</code>, <code>Metal</code>, <code>DiamondPlate</code>, <code>CorrodedMetal</code>, <code>Grass</code>, <code>Sand</code>, <code>Ice</code>, <code>Glass</code>, <code>ForceField</code>, <code>Water</code></li>
+<li><strong><code>Enum.SurfaceType</code></strong>: <code>Smooth</code>, <code>Studs</code>, <code>Inlet</code>, <code>Weld</code>, <code>Hinge</code></li>
+<li><strong><code>Enum.EasingStyle</code></strong>: <code>Linear</code>, <code>Sine</code>, <code>Back</code>, <code>Quad</code>, <code>Quart</code>, <code>Quint</code>, <code>Bounce</code>, <code>Elastic</code>, <code>Exponential</code>, <code>Circular</code>, <code>Cubic</code></li>
+<li><strong><code>Enum.EasingDirection</code></strong>: <code>In</code>, <code>Out</code>, <code>InOut</code></li>
+<li><strong><code>Enum.RaycastFilterType</code></strong>: <code>Exclude</code>, <code>Include</code>, <code>Blacklist</code>, <code>Whitelist</code></li>
+<li><strong><code>Enum.KeyCode</code></strong>: <code>W</code>, <code>A</code>, <code>S</code>, <code>D</code>, <code>E</code>, <code>F</code>, <code>Q</code>, <code>R</code>, <code>Space</code>, <code>LeftShift</code>, <code>RightShift</code>, <code>One</code>, <code>Two</code>, <code>Three</code>, <code>Four</code>, <code>Five</code>, <code>Return</code>, <code>Escape</code>, <code>Up</code>, <code>Down</code>, <code>Left</code>, <code>Right</code></li>
+<li><strong><code>Enum.UserInputType</code></strong>: <code>MouseButton1</code>, <code>MouseButton2</code>, <code>Touch</code>, <code>Keyboard</code>, <code>MouseMovement</code></li>
+<li><strong><code>Enum.HumanoidStateType</code></strong>: <code>Running</code>, <code>Jumping</code>, <code>Freefall</code>, <code>Seated</code>, <code>Dead</code>, <code>Climbing</code></li>
+</ul>
+<hr>
+<h2 id="user-content-6-datamodel-サービスと全-instance-クラス仕様">6. DataModel サービスと全 <code>Instance</code> クラス仕様</h2>
+<h3 id="user-content-61-全-instance-共通のプロパティメソッドイベント">6.1 全 <code>Instance</code> 共通のプロパティ・メソッド・イベント</h3>
+<p><code>Instance.new(className, optionalParent)</code> で生成されるすべてのオブジェクトは以下の共通機能を持ちます（存在しないプロパティ名でアクセスすると、自動的にその名前の最初の子要素 <code>FindFirstChild</code> を探索します）。</p>
+<ul>
+<li><strong>共通プロパティ</strong>: <code>Name: string</code>, <code>ClassName: string</code>（読取専用）, <code>Parent: Instance?</code></li>
+<li><strong>共通メソッド</strong>:
+<ul>
+<li><code>:IsA(className: string): boolean</code>（継承関係を考慮して判定。例: <code>SpawnLocation:IsA("BasePart") == true</code>）</li>
+<li><code>:FindFirstChild(name: string, recursive?: boolean): Instance?</code></li>
+<li><code>:FindFirstChildOfClass(className: string): Instance?</code></li>
+<li><code>:FindFirstChildWhichIsA(className: string, recursive?: boolean): Instance?</code></li>
+<li><code>:FindFirstAncestor(name: string): Instance?</code> / <code>:FindFirstAncestorWhichIsA(className: string): Instance?</code></li>
+<li><code>:WaitForChild(name: string, timeoutSec?: number): Instance?</code></li>
+<li><code>:GetChildren(): { Instance }</code> / <code>:GetDescendants(): { Instance }</code></li>
+<li><code>:Clone(): Instance</code> / <code>:Destroy()</code> / <code>:ClearAllChildren()</code> / <code>:GetFullName(): string</code></li>
+<li><code>:GetAttribute(key: string): any</code> / <code>:SetAttribute(key: string, val: any)</code> / <code>:GetAttributes(): { [string]: any }</code></li>
+<li><code>:GetPropertyChangedSignal(propName: string): RBXScriptSignal</code></li>
+</ul>
+</li>
+<li><strong>共通イベント (<code>RBXScriptSignal</code>)</strong>:
+<ul>
+<li><code>Changed(propName)</code>, <code>ChildAdded(child)</code>, <code>ChildRemoved(child)</code>, <code>DescendantAdded(desc)</code>, <code>Destroying()</code></li>
+</ul>
+</li>
+</ul>
+<h3 id="user-content-62-サービス一覧gamegetservice">6.2 サービス一覧（<code>game:GetService("...")</code>）</h3>
+<div class="table-wrapper"><table><thead><tr><th align="left">サービス名</th><th align="left">主なプロパティ・メソッド・イベント</th></tr></thead><tbody><tr><td align="left"><strong><code>Workspace</code></strong> (<code>workspace</code>)</td><td align="left"><code>Gravity: number</code> (<code>196.2</code>), <code>FallenPartsDestroyHeight: number</code> (<code>-120</code>), <code>:Raycast(origin: Vector3, direction: Vector3, params?: RaycastParams): RaycastResult?</code>（戻り値は <code>.Instance</code>, <code>.Position</code>, <code>.Normal</code>, <code>.Distance</code>, <code>.Material</code> を持つ）</td></tr><tr><td align="left"><strong><code>Players</code></strong></td><td align="left"><code>LocalPlayer: Player</code>, <code>RespawnTime: number</code> (<code>2.5</code>), <code>:GetPlayers(): { Player }</code>, <code>:GetPlayerFromCharacter(model): Player?</code>, イベント: <code>PlayerAdded(player)</code>, <code>PlayerRemoving(player)</code></td></tr><tr><td align="left"><strong><code>Lighting</code></strong></td><td align="left"><code>ClockTime: number</code> (<code>0..24</code> 太陽・夕焼け・星空と連動), <code>Brightness: number</code> (<code>2.0</code>), <code>Ambient: Color3</code>, <code>FogStart: number</code>, <code>FogEnd: number</code>, <code>FogColor: Color3</code></td></tr><tr><td align="left"><strong><code>RunService</code></strong></td><td align="left">イベント: <code>Heartbeat(dt)</code>, <code>Stepped(time, dt)</code>, <code>RenderStepped(dt)</code> / メソッド: <code>:IsStudio()</code>, <code>:IsClient()</code>, <code>:IsServer()</code></td></tr><tr><td align="left"><strong><code>TweenService</code></strong></td><td align="left"><code>:Create(instance: Instance, tweenInfo: TweenInfo, goalTable: table): Tween</code>（<code>Tween</code> は <code>:Play()</code>, <code>:Pause()</code>, <code>:Cancel()</code>, イベント <code>.Completed</code> を持つ。<code>number</code>, <code>Vector3</code>, <code>Color3</code>, <code>CFrame</code>, <code>UDim2</code> を補間可能）</td></tr><tr><td align="left"><strong><code>UserInputService</code></strong></td><td align="left"><code>:IsKeyDown(Enum.KeyCode.E): boolean</code>, イベント: <code>InputBegan(inputObj, processed)</code>, <code>InputEnded(inputObj, processed)</code>, <code>JumpRequest()</code></td></tr><tr><td align="left"><strong><code>Debris</code></strong></td><td align="left"><code>:AddItem(instance: Instance, lifetimeSeconds?: number)</code>（指定秒数後に自動 <code>:Destroy()</code>）</td></tr><tr><td align="left"><strong><code>ReplicatedStorage</code></strong> / <strong><code>ServerScriptService</code></strong> / <strong><code>StarterGui</code></strong> / <strong><code>StarterPack</code></strong> / <strong><code>StarterPlayer</code></strong> / <strong><code>SoundService</code></strong></td><td align="left">コンテナサービス（<code>SoundService.MasterVolume</code> 等）</td></tr></tbody></table></div>
+<h3 id="user-content-63-生成配置可能なクラス別リファレンス">6.3 生成・配置可能なクラス別リファレンス</h3>
+<div class="table-wrapper"><table><thead><tr><th align="left">クラス名（継承元）</th><th align="left">固有プロパティ</th><th align="left">固有メソッド・イベント・挙動</th></tr></thead><tbody><tr><td align="left"><strong><code>Part</code></strong> (<code>BasePart</code>)</td><td align="left"><code>Position: Vector3</code>, <code>Size: Vector3</code>, <code>Orientation: Vector3</code> (度), <code>CFrame: CFrame</code>, <code>Color: Color3</code>, <code>BrickColor: BrickColor</code>, <code>Material: string</code>, <code>Shape: string</code> (<code>"Block" | "Ball" | "Cylinder" | "Wedge"</code>), <code>Transparency: number</code> (<code>0..1</code>), <code>Reflectance: number</code> (<code>0..1</code>), <code>Anchored: boolean</code>, <code>CanCollide: boolean</code>, <code>CastShadow: boolean</code>, <code>TopSurface: string</code> (<code>"Studs" | "Smooth"</code>), <code>Locked: boolean</code>, <code>Velocity: Vector3</code></td><td align="left">イベント: <code>Touched(otherPart)</code>, <code>TouchEnded(otherPart)</code>（※ <code>CanCollide = false</code> のトリガー領域でも <code>Touched</code> は発火します）</td></tr><tr><td align="left"><strong><code>WedgePart</code></strong> (<code>BasePart</code>)</td><td align="left"><code>BasePart</code> と同一（既定 <code>Shape = "Wedge"</code>）</td><td align="left"><code>+Z</code> 下端から <code>-Z</code> 上端へ向かって登るスロープ衝突判定を持つ</td></tr><tr><td align="left"><strong><code>SpawnLocation</code></strong> (<code>Part</code>)</td><td align="left"><code>Part</code> と同一</td><td align="left">スポーン紋章が上面に描画され、プレイヤーの初期出現・リスポーン地点になる</td></tr><tr><td align="left"><strong><code>Seat</code></strong> (<code>BasePart</code>)</td><td align="left"><code>BasePart</code> 全属性 ＋ <code>Disabled: boolean</code> (<code>false</code>), <code>Occupant: Humanoid?</code>（読取）</td><td align="left">プレイヤーが触れると自動で90度着席姿勢で座り、移動・回転する <code>Seat</code> にも追従。ジャンプで離席。メソッド <code>:Sit(humanoid)</code> で強制着席も可能</td></tr><tr><td align="left"><strong><code>MeshPart</code></strong> (<code>BasePart</code>)</td><td align="left"><code>BasePart</code> 全属性 ＋ <code>MeshId: string</code>（<code>.obj</code> の URL 例: <code>"/uploads/mesh_xxx.obj"</code> または <code>"/assets/meshes/crystal_gem.obj"</code>）</td><td align="left">Wavefront <code>.obj</code> を自動正規化して <code>Size</code> スタッド寸法・指定 <code>Color</code> / <code>Material</code>・影付きで描画</td></tr><tr><td align="left"><strong><code>Sound</code></strong> (<code>Instance</code>)</td><td align="left"><code>SoundId: string</code>（<code>.mp3/.wav/.ogg</code> URL）, <code>Volume: number</code> (<code>0..4</code>), <code>PlaybackSpeed: number</code> (<code>0.2..4</code>), <code>Looped: boolean</code>, <code>Playing: boolean</code>, <code>IsPlaying: boolean</code>, <code>RollOffMaxDistance: number</code> (<code>90</code>), <code>RollOffMinDistance: number</code> (<code>8</code>)</td><td align="left">メソッド: <code>:Play()</code>, <code>:Stop()</code>, <code>:Pause()</code>, <code>:Resume()</code> / イベント: <code>Ended(soundId)</code>。<code>BasePart</code> の子なら3D距離減衰、<code>Workspace</code> 直下なら全体2D BGMとして再生</td></tr><tr><td align="left"><strong><code>Model</code></strong> (<code>PVInstance</code>) / <strong><code>Folder</code></strong> (<code>Instance</code>)</td><td align="left"><code>Name</code>, <code>Parent</code></td><td align="left"><code>Model</code> は <code>:MoveTo(vec3)</code> および <code>:PivotTo(cframe)</code> で配下の全 <code>BasePart</code> を一括平行移動可能</td></tr><tr><td align="left"><strong><code>Player</code></strong> (<code>Instance</code>)</td><td align="left"><code>UserId: number</code>, <code>DisplayName: string</code>, <code>Character: Model?</code></td><td align="left">イベント: <code>CharacterAdded(charModel)</code>, <code>Chatted(message)</code>。子に <code>Folder</code> 名 <code>"leaderstats"</code> を作り <code>IntValue</code> 等を入れると右上のリーダーボードに自動表示！</td></tr><tr><td align="left"><strong><code>Humanoid</code></strong> (<code>Instance</code>)</td><td align="left"><code>Health: number</code> (<code>100</code>), <code>MaxHealth: number</code> (<code>100</code>), <code>WalkSpeed: number</code> (<code>16</code>), <code>JumpPower: number</code> (<code>50</code>), <code>Sit: boolean</code>, <code>SeatPart: Seat?</code></td><td align="left">メソッド: <code>:TakeDamage(amount)</code> / イベント: <code>Died()</code>, <code>HealthChanged(newHealth)</code>, <code>Jumping(active)</code>, <code>Seated(active, seatPart)</code></td></tr><tr><td align="left"><strong><code>Tool</code></strong> (<code>Model</code>)</td><td align="left"><code>ToolTip: string</code>, <code>CanBeDropped: boolean</code></td><td align="left"><code>StarterPack</code> に入れると画面下部ホットバー（<code>1</code>〜<code>9</code>キー）に表示。子に <code>Part</code> 名 <code>"Handle"</code> を置くと右手に描画。イベント: <code>Equipped()</code>, <code>Unequipped()</code>, <code>Activated()</code>（装備中クリック/タップ時）</td></tr><tr><td align="left"><strong><code>ClickDetector</code></strong> (<code>Instance</code>)</td><td align="left"><code>MaxActivationDistance: number</code> (<code>32</code>)</td><td align="left"><code>BasePart</code> の子に配置。プレイヤーがパーツをクリック/タップすると <code>MouseClick(player)</code> が発火</td></tr><tr><td align="left"><strong><code>ProximityPrompt</code></strong> (<code>Instance</code>)</td><td align="left"><code>ActionText: string</code>, <code>ObjectText: string</code>, <code>KeyboardKeyCode: string</code> (<code>"E"</code>), <code>MaxActivationDistance: number</code> (<code>12</code>), <code>Enabled: boolean</code></td><td align="left"><code>BasePart</code> の子に配置。近づくと3D空間に <code>[E]</code> ボタンUIが出現し、押すと <code>Triggered(player)</code> が発火</td></tr><tr><td align="left"><strong><code>PointLight</code></strong> (<code>Instance</code>)</td><td align="left"><code>Color: Color3</code>, <code>Brightness: number</code> (<code>2.0</code>), <code>Range: number</code> (<code>16</code>), <code>Enabled: boolean</code></td><td align="left"><code>BasePart</code> の子に配置すると周囲を照らすリアルタイム点光源（シーン内最大8灯）</td></tr><tr><td align="left"><strong><code>ParticleEmitter</code></strong> (<code>Instance</code>)</td><td align="left"><code>Color: Color3</code>, <code>Rate: number</code> (<code>20</code>), <code>Lifetime: number</code> (<code>1.5</code>), <code>Speed: number</code> (<code>8</code>), <code>Size: number</code> (<code>0.45</code>), <code>Enabled: boolean</code></td><td align="left"><code>BasePart</code> の子に配置すると3Dネオンパーティクルを放出</td></tr><tr><td align="left"><strong><code>Explosion</code></strong> (<code>Instance</code>)</td><td align="left"><code>Position: Vector3</code>, <code>BlastRadius: number</code> (<code>14</code>), <code>BlastPressure: number</code></td><td align="left"><code>Parent = workspace</code> にした瞬間、指定座標に爆発パーティクルを発生させる（<code>Debris:AddItem(exp, 2)</code> 併用推奨）</td></tr><tr><td align="left"><strong><code>BillboardGui</code></strong> (<code>Instance</code>)</td><td align="left"><code>StudsOffset: Vector3</code> (<code>0, 3, 0</code>), <code>Enabled: boolean</code></td><td align="left"><code>BasePart</code> の子に置き、さらに子に <code>TextLabel</code> を入れるとパーツ頭上に常時テキスト表示</td></tr><tr><td align="left"><strong><code>ScreenGui</code></strong> / <strong><code>Frame</code></strong> / <strong><code>TextLabel</code></strong> / <strong><code>TextButton</code></strong></td><td align="left"><code>Position: UDim2</code>, <code>Size: UDim2</code>, <code>BackgroundColor3: Color3</code>, <code>BackgroundTransparency: number</code>, <code>Text: string</code>, <code>TextColor3: Color3</code>, <code>TextSize: number</code>, <code>Visible: boolean</code></td><td align="left"><code>StarterGui</code> 内の <code>ScreenGui</code> 配下に配置。<code>TextButton</code> はクリック時に <code>MouseButton1Click()</code> / <code>Activated()</code> イベントが発火</td></tr><tr><td align="left"><strong><code>IntValue</code> / <code>NumberValue</code> / <code>StringValue</code> / <code>BoolValue</code> / <code>ObjectValue</code></strong></td><td align="left"><code>Value: number | string | boolean | Instance?</code></td><td align="left"><code>ValueBase</code> 派生クラス。<code>leaderstats</code> のスコア管理やスクリプト間データ共有に使用</td></tr><tr><td align="left"><strong><code>RemoteEvent</code></strong> / <strong><code>BindableEvent</code></strong></td><td align="left">—</td><td align="left"><code>RemoteEvent</code>: <code>:FireServer(...)</code>, <code>:FireClient(plr, ...)</code>, <code>:FireAllClients(...)</code>, <code>OnServerEvent</code>, <code>OnClientEvent</code> / <code>BindableEvent</code>: <code>:Fire(...)</code>, <code>Event</code></td></tr></tbody></table></div>
+<hr>
+<h2 id="user-content-7-bloxverse-studio-web-ide-操作機能リファレンス">7. BloxVerse Studio (Web IDE) 操作・機能リファレンス</h2>
+<h3 id="user-content-71-画面構成5ペインドック構造">7.1 画面構成（5ペイン・ドック構造）</h3>
+<ol>
+<li><strong>上部リボンツールバー (Ribbon Bar)</strong>:
+<ul>
+<li><strong>履歴・編集</strong>: <code>Undo (Ctrl+Z)</code>, <code>Redo (Ctrl+Y)</code>, <code>複製 (Ctrl+D)</code>, <code>削除 (Delete / Backspace)</code></li>
+<li><strong>3D ギズモツール</strong>: <code>Select</code>（選択枠のみ）、<code>Move</code>（XYZ 3軸矢印ドラッグ移動）、<code>Scale</code>（6面ハンドル拡縮）、<code>Rotate</code>（3軸リング回転）＋ <strong>グリッドスナップ設定</strong>（<code>Move</code> スタッド刻み / <code>Rot</code> 角度刻み）</li>
+<li><strong>ワンクリック挿入 &amp; インポーター</strong>:
+<ul>
+<li>基本形状: <code>Block</code>, <code>Sphere</code>, <code>Wedge</code>, <code>Cylinder</code></li>
+<li><strong><code>🪑 Seat</code></strong>: 座れるブロックをカメラ前方に即座に配置</li>
+<li><strong><code>📦 OBJ読込</code></strong>: ローカルの <code>.obj</code> 3Dファイルをサーバーへアップロードし、アスペクト比を維持した <code>MeshPart</code> を自動生成</li>
+<li><strong><code>🎵 音声追加</code></strong>: ローカルの <code>.mp3</code> / <code>.wav</code> / <code>.ogg</code> / <code>.m4a</code> 等をアップロードし、<code>Sound</code> インスタンスとして配置（選択中のパーツがあれば3D音源としてその子に、なければ <code>Workspace</code> 全体BGMとして配置）</li>
+<li><strong><code>📜 Luau Script</code></strong>: 選択中のパーツまたは <code>ServerScriptService</code> に Luau スクリプトを追加しエディタを開く</li>
+</ul>
+</li>
+<li><strong>外観・物理クイック変更</strong>: 35色 <code>BrickColor</code> ポップオーバー、<code>Material</code> セレクタ、<code>⚓ Anchor</code> 固定切替、<code>📦 Group</code>（<code>Model</code> 化）</li>
+<li><strong>シミュレーション制御</strong>:
+<ul>
+<li><strong><code>▶ Play (F5)</code></strong>: 現在の編集状態をスナップショット保存し、自キャラをスポーンさせて全 Luau スクリプト・物理・音響を実機テスト</li>
+<li><strong><code>▶▶ Run (F8)</code></strong>: 自キャラを出さずフリーカメラのまま物理演算と Luau スクリプトのみを実行</li>
+<li><strong><code>⏹ Stop (Shift+F5)</code></strong>: 全コルーチンと音声を停止し、テスト開始前の正確なシーン状態へ自動復元</li>
+</ul>
+</li>
+<li><strong>公開・権限管理</strong>: <strong><code>☁ 保存・公開 (Ctrl+S)</code></strong>、およびオーナー専用の <strong><code>👥 共同編集者</code></strong>（他の <code>@Username</code> や <code>User ID</code> に編集権限を付与・解除）</li>
+</ul>
+</li>
+<li><strong>左ドック — Toolbox</strong>:
+<ul>
+<li>ワンクリックでスクリプト組み込み済みアセットを配置可能：<code>Chair (Seat)</code>, <code>Park Bench (2 Seats)</code>, <code>Jukebox + Sound</code>, <code>Crystal Gem (.OBJ)</code>, <code>Lava KillBrick</code>, <code>Moving Platform</code>, <code>Fading Neon Pad</code>, <code>Jump Booster</code>, <code>Gold Coin</code>, <code>Pine Tree</code>, <code>Day/Night Luau</code></li>
+</ul>
+</li>
+<li><strong>中央ドック — 3D Workspace タブ &amp; マルチタブ Luau エディタ</strong>:
+<ul>
+<li><strong>3D 視点操作</strong>: <code>WASD</code> / 矢印キー（前後左右）、<code>E</code> / <code>Space</code>（上昇）、<code>Q</code>（下降）、<code>Shift</code>（低速微調整）、右ドラッグ（視点回転）、中ドラッグまたは <code>Shift + 右ドラッグ</code>（平行移動）、ホイール（ズーム）、<code>F</code> キー（選択パーツへフォーカス）、右上 <code>ViewCube</code>（Front / Top / Right / Iso）、左下オン・スクリーン <code>Fly Pad</code></li>
+<li><strong>Luau コードエディタ</strong>: シンタックスハイライト、行番号、<strong>リアルタイム Luau 構文チェッカー</strong>（入力中に <code>parseLuau</code> で構文エラー行・列を即座に表示）、オートコンプリート（<code>game:</code>, <code>Instance.</code>, <code>Vector3.</code>, <code>CFrame.</code>, <code>Color3.</code>, <code>BrickColor.</code>, <code>Enum.</code>, <code>task.</code>）、定型スニペット挿入ボタン</li>
+</ul>
+</li>
+<li><strong>右ドック — Explorer（上段） &amp; Properties（下段）</strong>:
+<ul>
+<li><strong>Explorer</strong>: <code>DataModel</code> 全階層のツリー検索・展開、<code>＋ 追加</code> モーダルからの全23クラス挿入、スクリプトのダブルクリックによるエディタ起動</li>
+<li><strong>Properties</strong>: 選択中オブジェクトのカテゴリ別リアルタイム双方向編集（<code>Sound</code> の試聴再生ボタンや <code>.obj</code> / 音声差し替えアップロード機能を含む）</li>
+</ul>
+</li>
+<li><strong>下ドック — Output コンソール &amp; Luau Command Bar</strong>:
+<ul>
+<li><code>print</code> / <code>warn</code> / <code>error</code> のタイムスタンプ付き色分け出力と、編集中の <code>DataModel</code> に対して直接ワンライナー Luau（自動パーツ大量生成ループ等）を実行できる <strong><code>Luau &gt;</code> コマンドバー</strong>を搭載</li>
+</ul>
+</li>
+</ol>
+<hr>
+<h2 id="user-content-8-シリアライズ-place-datamodel-json-スキーマ仕様">8. シリアライズ Place <code>DataModel</code> JSON スキーマ仕様</h2>
+<p>他のAIにワールドデータ JSON 自体を生成・編集させる場合、各ノードは以下の再帰スキーマに従います（数値ベクトル・色・UDim2 は内部 JSON では数値配列で保持されます）。</p>
+<pre><code class="language-json">{
+  "id": "part_a1b2c3d4e5",
+  "className": "Part",
+  "name": "MovingBridge",
+  "properties": {
+    "Position": [0, 8.5, -24],
+    "Size": [10, 1.2, 10],
+    "Orientation": [0, 45, 0],
+    "Color": [0.15, 0.68, 1.0],
+    "BrickColor": "Electric blue",
+    "Material": "Neon",
+    "Shape": "Block",
+    "Transparency": 0,
+    "Reflectance": 0,
+    "Anchored": true,
+    "CanCollide": true,
+    "CastShadow": true,
+    "TopSurface": "Smooth",
+    "Locked": false,
+    "Velocity": [0, 0, 0]
+  },
+  "attributes": {
+    "Speed": 12
+  },
+  "children": [
+    {
+      "id": "scr_9988776655",
+      "className": "Script",
+      "name": "BridgeScript",
+      "properties": {
+        "Source": "local part = script.Parent :: BasePart\nprint(part.Name)\n",
+        "Disabled": false
+      },
+      "attributes": {},
+      "children": []
+    }
+  ]
+}
+</code></pre>
+<hr>
+<h2 id="user-content-9-ai-がそのまま参考にできる実践-luau-スクリプト集">9. AI がそのまま参考にできる実践 Luau スクリプト集</h2>
+<h3 id="user-content-例1リーダーボードチェックポイント回転トラップ勝利サウンド">例1：リーダーボード＋チェックポイント＋回転トラップ＋勝利サウンド</h3>
+<pre><code class="language-lua">--!strict
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local StarterGui = game:GetService("StarterGui")
+
+-- 1. HUD を動的に構築
+local gui = Instance.new("ScreenGui", StarterGui)
+gui.Name = "GameHud"
+local banner = Instance.new("TextLabel", gui)
+banner.Size = UDim2.new(0, 380, 0, 36)
+banner.Position = UDim2.new(0.5, -190, 0, 12)
+banner.BackgroundColor3 = Color3.fromRGB(20, 24, 36)
+banner.TextColor3 = Color3.fromRGB(255, 230, 120)
+banner.Text = "ゴールを目指してコインを集めよう！"
+
+-- 2. プレイヤー参加時に leaderstats を作成
+local function setupPlayer(player: Player)
+    local stats = Instance.new("Folder", player)
+    stats.Name = "leaderstats"
+
+    local coins = Instance.new("IntValue", stats)
+    coins.Name = "Coins"
+    coins.Value = 0
+end
+
+Players.PlayerAdded:Connect(setupPlayer)
+for _, p in Players:GetPlayers() do
+    setupPlayer(p)
+end
+
+-- 3. 回転するネオン障害物とゴール台を生成
+local spinner = Instance.new("Part", workspace)
+spinner.Name = "LaserSpinner"
+spinner.Size = Vector3.new(18, 1.2, 1.2)
+spinner.Position = Vector3.new(0, 3, -18)
+spinner.Material = Enum.Material.Neon
+spinner.BrickColor = BrickColor.new("Really red")
+
+spinner.Touched:Connect(function(hit: BasePart)
+    local hum = hit.Parent and hit.Parent:FindFirstChild("Humanoid") :: Humanoid?
+    if hum and hum.Health &gt; 0 then
+        hum:TakeDamage(100)
+    end
+end)
+
+-- 4. 近接プロンプト付きゴール宝箱 + 効果音
+local chest = Instance.new("Part", workspace)
+chest.Name = "TreasureChest"
+chest.Size = Vector3.new(4, 3, 3)
+chest.Position = Vector3.new(0, 2, -36)
+chest.BrickColor = BrickColor.new("Gold")
+chest.Material = Enum.Material.Metal
+
+local winSound = Instance.new("Sound", chest)
+winSound.SoundId = "/assets/sounds/blox_adventure_bgm.wav"
+winSound.Volume = 1.0
+
+local prompt = Instance.new("ProximityPrompt", chest)
+prompt.ObjectText = "黄金の宝箱"
+prompt.ActionText = "開けて +100 Coins 獲得"
+
+prompt.Triggered:Connect(function(player: Player)
+    winSound:Play()
+    local stats = player:FindFirstChild("leaderstats")
+    local coins = stats and stats:FindFirstChild("Coins") :: IntValue?
+    if coins then
+        coins.Value += 100
+    end
+    banner.Text = `🎉 {player.Name} が宝箱を開けました！ (Total: {coins and coins.Value or 0})`
+
+    local exp = Instance.new("Explosion", workspace)
+    exp.Position = chest.Position + Vector3.new(0, 3, 0)
+    TweenService:Create(
+        chest,
+        TweenInfo.new(0.3, Enum.EasingStyle.Back, Enum.EasingDirection.Out, 0, true),
+        { Size = Vector3.new(5, 4, 4) }
+    ):Play()
+end)
+
+-- 5. 毎フレーム更新
+RunService.Heartbeat:Connect(function(dt: number)
+    spinner.Orientation += Vector3.new(0, 90 * dt, 0)
+end)
+</code></pre>
+<h3 id="user-content-例2-studio-の-luau--コマンドバーで円形スタジアム観客席-seat-を自動生成するワンライナー">例2： Studio の <code>Luau &gt;</code> コマンドバーで円形スタジアム＆観客席 (<code>Seat</code>) を自動生成するワンライナー</h3>
+<pre><code class="language-lua">for i = 1, 12 do local a = (i / 12) * math.pi * 2 local s = Instance.new("Seat", workspace) s.Position = Vector3.new(math.cos(a) * 16, 1, math.sin(a) * 16) s.Orientation = Vector3.new(0, math.deg(math.atan2(-math.cos(a), -math.sin(a))), 0) s.BrickColor = BrickColor.Random() end
+</code></pre>
